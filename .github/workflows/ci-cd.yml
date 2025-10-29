@@ -1,0 +1,109 @@
+name: CI/CD
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME_FRONTEND: ${{ github.repository }}-frontend
+  IMAGE_NAME_BACKEND: ${{ github.repository }}-backend
+
+jobs:
+  build-test-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.24.3"
+      - name: Get packages
+        run: flutter pub get
+        working-directory: frontend
+      - name: Run unit/widget tests
+        run: flutter test
+        working-directory: frontend
+      - name: Build Docker image
+        run: docker build -f Dockerfile.web -t $REGISTRY/${{ env.IMAGE_NAME_FRONTEND }}:${{ github.sha }} ./frontend
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push image (staging tag on branches, prod on main)
+        run: |
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            docker tag $REGISTRY/${{ env.IMAGE_NAME_FRONTEND }}:${{ github.sha }} $REGISTRY/${{ env.IMAGE_NAME_FRONTEND }}:prod
+            docker push $REGISTRY/${{ env.IMAGE_NAME_FRONTEND }}:prod
+          else
+            docker tag $REGISTRY/${{ env.IMAGE_NAME_FRONTEND }}:${{ github.sha }} $REGISTRY/${{ env.IMAGE_NAME_FRONTEND }}:staging
+            docker push $REGISTRY/${{ env.IMAGE_NAME_FRONTEND }}:staging
+          fi
+
+  build-test-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install
+        run: npm ci
+        working-directory: backend
+      - name: Unit & integration tests
+        run: npm test --silent
+        working-directory: backend
+      - name: Build Docker image
+        run: docker build -t $REGISTRY/${{ env.IMAGE_NAME_BACKEND }}:${{ github.sha }} ./backend
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push image (staging tag on branches, prod on main)
+        run: |
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            docker tag $REGISTRY/${{ env.IMAGE_NAME_BACKEND }}:${{ github.sha }} $REGISTRY/${{ env.IMAGE_NAME_BACKEND }}:prod
+            docker push $REGISTRY/${{ env.IMAGE_NAME_BACKEND }}:prod
+          else
+            docker tag $REGISTRY/${{ env.IMAGE_NAME_BACKEND }}:${{ github.sha }} $REGISTRY/${{ env.IMAGE_NAME_BACKEND }}:staging
+            docker push $REGISTRY/${{ env.IMAGE_NAME_BACKEND }}:staging
+          fi
+
+  e2e-smoke:
+    needs: [build-test-frontend, build-test-backend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create .env
+        run: |
+          echo "SUPABASE_URL=${{ secrets.SUPABASE_URL }}" >> .env
+          echo "SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }}" >> .env
+      - name: Replace local builds with pulled images
+        run: |
+          cat > docker-compose.ci.yml <<'YML'
+          services:
+            backend:
+              image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_BACKEND }}:${{ github.ref_name == 'main' && 'prod' || 'staging' }}
+              ports: ["8080:8080"]
+              environment:
+                - SUPABASE_URL=${SUPABASE_URL}
+                - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+            frontend:
+              image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_FRONTEND }}:${{ github.ref_name == 'main' && 'prod' || 'staging' }}
+              ports: ["3000:80"]
+              depends_on: ["backend"]
+          YML
+      - name: Start containers
+        run: docker compose -f docker-compose.ci.yml up -d
+      - name: Health check backend
+        run: |
+          sleep 5
+          curl -f http://localhost:8080/health
+      - name: Stop
+        if: always()
+        run: docker compose -f docker-compose.ci.yml down
